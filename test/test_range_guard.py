@@ -94,7 +94,8 @@ def test_ros_topics_limit_speed_and_fail_safe():
                 executor.spin_once(timeout_sec=0.05)
                 for actual in received:
                     if abs(actual.linear.x - expected_x) < 1e-6:
-                        assert actual.angular.z == pytest.approx(0.2)
+                        expected_angular = 0.0 if invalid else 0.2
+                        assert actual.angular.z == pytest.approx(expected_angular)
                         return
             pytest.fail(f'No safe command with linear.x={expected_x} was received')
 
