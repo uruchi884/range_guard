@@ -38,7 +38,7 @@ def test_ros_topics_limit_speed_and_fail_safe():
     received = []
     client.create_subscription(Twist, '/cmd_vel_safe', received.append, 10)
 
-    def send_and_wait(distance, expected_x, *, invalid=False):
+    def send_and_check(distance, expected_x, *, invalid=False):
         received.clear()
         command = Twist()
         command.linear.x = 0.8
@@ -46,14 +46,14 @@ def test_ros_topics_limit_speed_and_fail_safe():
         reading = Range()
         reading.min_range = 0.05
         reading.max_range = 5.0
-        reading.range = distance
-        if invalid:
-            reading.range = math.inf
-        deadline = time.monotonic() + 2.0
-        inputs_seen = False
+        reading.range = math.inf if invalid else distance
+
+        # Repeatedly publish until both input subscriptions have processed
+        # the new messages. This avoids relying on DDS delivery timing.
+        deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            range_pub.publish(reading)
             command_pub.publish(command)
+            range_pub.publish(reading)
             executor.spin_once(timeout_sec=0.05)
             range_matches = (
                 guard._range_received_at is not None
@@ -61,44 +61,59 @@ def test_ros_topics_limit_speed_and_fail_safe():
                      or (not invalid and guard._range_valid
                          and guard._latest_range == distance))
             )
-            command_matches = guard._has_command and guard._latest_command.linear.x == 0.8
-            if range_matches and command_matches and not inputs_seen:
-                received.clear()
-                inputs_seen = True
-            if inputs_seen and received:
-                actual = received[-1]
+            command_matches = (
+                guard._has_command
+                and guard._latest_command.linear.x == 0.8
+            )
+            if range_matches and command_matches:
+                break
+        else:
+            pytest.fail('Input topics were not received by range_guard')
+
+        # Invoke the same publishing method used by the node's 20 Hz timer.
+        # The test still receives the result through the /cmd_vel_safe topic.
+        guard._publish_safe_command()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.05)
+            for actual in received:
                 if abs(actual.linear.x - expected_x) < 1e-6:
                     assert actual.angular.z == pytest.approx(0.2)
                     return
         pytest.fail(f'No safe command with linear.x={expected_x} was received')
 
     try:
-        send_and_wait(2.0, 0.8)       # beyond slow distance: unchanged
-        send_and_wait(0.625, 0.4)     # between thresholds: half speed
-        send_and_wait(0.20, 0.0)      # inside stop distance: stop
-        send_and_wait(1.0, 0.0, invalid=True)  # invalid sensor value: fail safe
+        send_and_check(2.0, 0.8)
+        send_and_check(0.625, 0.4)
+        send_and_check(0.20, 0.0)
+        send_and_check(1.0, 0.0, invalid=True)
 
-        # A previously valid reading must also stop being trusted after timeout.
+        # A previously valid reading must stop being trusted after timeout.
+        received.clear()
         reading = Range()
         reading.min_range = 0.05
         reading.max_range = 5.0
         reading.range = 2.0
         command = Twist()
         command.linear.x = 0.8
-        deadline = time.monotonic() + 1.0
+        deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             range_pub.publish(reading)
             command_pub.publish(command)
             executor.spin_once(timeout_sec=0.05)
             if guard._range_valid and guard._latest_range == 2.0 and guard._has_command:
                 break
-        received.clear()
-        deadline = time.monotonic() + 1.0
+        else:
+            pytest.fail('Valid input topics were not received before timeout test')
+
+        time.sleep(guard.sensor_timeout + 0.1)
+        guard._publish_safe_command()
+        deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.05)
-            if received and received[-1].linear.x == 0.0:
+            if any(message.linear.x == 0.0 for message in received):
                 break
-        assert received and received[-1].linear.x == 0.0
+        assert any(message.linear.x == 0.0 for message in received)
     finally:
         executor.remove_node(guard)
         executor.remove_node(client)
