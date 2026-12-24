@@ -38,51 +38,66 @@ def test_ros_topics_limit_speed_and_fail_safe():
     received = []
     client.create_subscription(Twist, '/cmd_vel_safe', received.append, 10)
 
-    def send_and_check(distance, expected_x, *, invalid=False):
-        received.clear()
-        command = Twist()
-        command.linear.x = 0.8
-        command.angular.z = 0.2
-        reading = Range()
-        reading.min_range = 0.05
-        reading.max_range = 5.0
-        reading.range = math.inf if invalid else distance
-
-        # Repeatedly publish until both input subscriptions have processed
-        # the new messages. This avoids relying on DDS delivery timing.
-        deadline = time.monotonic() + 3.0
+    try:
+        # Wait for DDS discovery before sending test messages. Without this,
+        # the first messages can be published before subscriptions match.
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            command_pub.publish(command)
-            range_pub.publish(reading)
-            executor.spin_once(timeout_sec=0.05)
-            range_matches = (
-                guard._range_received_at is not None
-                and ((invalid and not guard._range_valid)
-                     or (not invalid and guard._range_valid
-                         and guard._latest_range == distance))
-            )
-            command_matches = (
-                guard._has_command
-                and guard._latest_command.linear.x == 0.8
-            )
-            if range_matches and command_matches:
+            executor.spin_once(timeout_sec=0.1)
+            if (
+                command_pub.get_subscription_count() > 0
+                and range_pub.get_subscription_count() > 0
+                and client.count_publishers('/cmd_vel_safe') > 0
+            ):
                 break
         else:
-            pytest.fail('Input topics were not received by range_guard')
+            pytest.fail(
+                'ROS 2 topic discovery timed out: '
+                f'/cmd_vel subscribers={command_pub.get_subscription_count()}, '
+                f'/range subscribers={range_pub.get_subscription_count()}, '
+                f'/cmd_vel_safe publishers={client.count_publishers("/cmd_vel_safe")}'
+            )
 
-        # Invoke the same publishing method used by the node's 20 Hz timer.
-        # The test still receives the result through the /cmd_vel_safe topic.
-        guard._publish_safe_command()
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            executor.spin_once(timeout_sec=0.05)
-            for actual in received:
-                if abs(actual.linear.x - expected_x) < 1e-6:
-                    assert actual.angular.z == pytest.approx(0.2)
-                    return
-        pytest.fail(f'No safe command with linear.x={expected_x} was received')
+        def send_and_check(distance, expected_x, *, invalid=False):
+            received.clear()
+            command = Twist()
+            command.linear.x = 0.8
+            command.angular.z = 0.2
+            reading = Range()
+            reading.min_range = 0.05
+            reading.max_range = 5.0
+            reading.range = math.inf if invalid else distance
 
-    try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                command_pub.publish(command)
+                range_pub.publish(reading)
+                executor.spin_once(timeout_sec=0.05)
+                range_matches = (
+                    guard._range_received_at is not None
+                    and ((invalid and not guard._range_valid)
+                         or (not invalid and guard._range_valid
+                             and guard._latest_range == distance))
+                )
+                command_matches = (
+                    guard._has_command
+                    and guard._latest_command.linear.x == 0.8
+                )
+                if range_matches and command_matches:
+                    break
+            else:
+                pytest.fail('Input topics were not received by range_guard')
+
+            guard._publish_safe_command()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                executor.spin_once(timeout_sec=0.05)
+                for actual in received:
+                    if abs(actual.linear.x - expected_x) < 1e-6:
+                        assert actual.angular.z == pytest.approx(0.2)
+                        return
+            pytest.fail(f'No safe command with linear.x={expected_x} was received')
+
         send_and_check(2.0, 0.8)
         send_and_check(0.625, 0.4)
         send_and_check(0.20, 0.0)
@@ -96,7 +111,7 @@ def test_ros_topics_limit_speed_and_fail_safe():
         reading.range = 2.0
         command = Twist()
         command.linear.x = 0.8
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             range_pub.publish(reading)
             command_pub.publish(command)
