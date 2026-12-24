@@ -77,7 +77,7 @@ def test_ros_topics_limit_speed_and_fail_safe():
                     guard._range_received_at is not None
                     and ((invalid and not guard._range_valid)
                          or (not invalid and guard._range_valid
-                             and guard._latest_range == distance))
+                             and guard._latest_range == pytest.approx(distance)))
                 )
                 command_matches = (
                     guard._has_command
